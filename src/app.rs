@@ -95,12 +95,15 @@ impl Query {
     fn parse(filter: &str) -> Self {
         let mut query = Self::default();
         for term in filter.split(',').map(str::trim).filter(|term| !term.is_empty()) {
+            // Same-kind spans are alternatives: the loosest one wins.
             let understood = if let Some(span) = term.strip_prefix("older:") {
-                query.older = span_secs(span);
-                query.older.is_some()
+                let secs = span_secs(span);
+                query.older = secs.map(|s| query.older.map_or(s, |old| old.min(s)));
+                secs.is_some()
             } else if let Some(span) = term.strip_prefix("newer:") {
-                query.newer = span_secs(span);
-                query.newer.is_some()
+                let secs = span_secs(span);
+                query.newer = secs.map(|s| query.newer.map_or(s, |new| new.max(s)));
+                secs.is_some()
             } else {
                 let (list, attempt) = match term.strip_prefix("group:") {
                     Some(name) => (&mut query.groups, Attempt::parse(name)),
@@ -178,6 +181,8 @@ pub struct Model {
     /// Project folders holding a session that passes `filter`, most recently used first.
     /// `group` 0 means all; n means `groups[n - 1]`.
     pub groups:        Vec<PathBuf>,
+    /// Tab label for each entry of `groups`.
+    group_names:       Vec<String>,
     pub group:         usize,
     pub filter:        String,
     /// Term of `filter` that could not be understood, for the info row.
@@ -272,6 +277,7 @@ impl Model {
             visible: Vec::new(),
             selected: HashSet::new(),
             groups: Vec::new(),
+            group_names: Vec::new(),
             group: 0,
             filter: String::new(),
             filter_error: None,
@@ -296,6 +302,12 @@ impl Model {
         }
     }
 
+    /// How long the host may wait for input before the next frame: fast while the spinner
+    /// runs, slow otherwise (only the age column changes on its own).
+    pub fn frame_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(if matches!(self.stage, Stage::Loading) { 80 } else { 1000 })
+    }
+
     pub fn cursor(&self) -> Option<&Session> {
         self.visible.get(self.list.selected()?).map(|&i| &self.sessions[i])
     }
@@ -306,12 +318,9 @@ impl Model {
         matches!((&self.me, &s.owner), (Some((me, _)), Some(owner)) if me != owner)
     }
 
-    /// Tab labels: `[all]`, then each folder named after its newest session's project.
+    /// Tab labels: `[all]`, then one per folder in `groups`.
     pub fn group_labels(&self) -> Vec<&str> {
-        let name = |dir: &PathBuf| {
-            self.sessions.iter().find(|s| s.path.parent() == Some(dir)).map_or("?", project)
-        };
-        std::iter::once("[all]").chain(self.groups.iter().map(name)).collect()
+        std::iter::once("[all]").chain(self.group_names.iter().map(String::as_str)).collect()
     }
 
     /// Rebuild `groups` and `visible` after `sessions`, `group` or `filter` changed.
@@ -322,13 +331,15 @@ impl Model {
 
         // Tabs are the folders the filter leaves something in.
         let current = self.group.checked_sub(1).and_then(|i| self.groups.get(i).cloned());
+        // Each tab is named after the newest matching session in its folder.
         let mut seen = HashSet::new();
-        self.groups = matching
+        (self.groups, self.group_names) = matching
             .iter()
-            .filter_map(|&i| self.sessions[i].path.parent())
-            .filter(|dir| seen.insert(*dir))
-            .map(Path::to_path_buf)
-            .collect();
+            .map(|&i| &self.sessions[i])
+            .filter_map(|s| Some((s.path.parent()?, s)))
+            .filter(|(dir, _)| seen.insert(*dir))
+            .map(|(dir, s)| (dir.to_path_buf(), project(s).to_string()))
+            .unzip();
         // Follow the active folder by path; fall back to [all] when it no longer has a tab.
         self.group = current.and_then(|c| self.groups.iter().position(|g| *g == c)).map_or(0, |i| i + 1);
 
@@ -560,28 +571,18 @@ impl Model {
 
     /// Restore (or, with `restore` false, permanently delete) the trash items in `dirs`.
     fn empty_trash(&mut self, dirs: Vec<PathBuf>, restore: bool) {
-        let (mut done, mut failed, mut first) = (0, 0, None);
-        for dir in dirs {
-            let Some(item) = self.trash.iter().find(|item| item.dir == dir) else { continue };
-            let result = if restore { sessions::restore(item) } else { sessions::purge(item).map_err(Into::into) };
-            match result {
-                Ok(()) => {
-                    done += 1;
-                    if restore && let Ok(session) = sessions::parse(&item.original) {
-                        self.sessions.push(session);
-                    }
-                }
-                Err(e) => {
-                    failed += 1;
-                    first.get_or_insert(format!("{e:#}"));
-                }
-            }
-        }
         let verb = if restore { "restored" } else { "purged" };
-        self.status = match first {
-            None => format!("{verb} {done}"),
-            Some(e) => format!("{verb} {done}, {failed} failed: {e}"),
-        };
+        self.batch(dirs, verb, "", |m, dir| {
+            let item = m.trash.iter().find(|item| item.dir == dir)?;
+            let result = if restore { sessions::restore(item) } else { sessions::purge(item).map_err(Into::into) };
+            if result.is_ok()
+                && restore
+                && let Ok(session) = sessions::parse(&item.original)
+            {
+                m.sessions.push(session);
+            }
+            Some(result)
+        });
         self.sort();
         self.reload_trash();
         self.refilter();
@@ -615,63 +616,80 @@ impl Model {
         }
     }
 
-    /// Run `action` on each target still in `sessions`; returns (succeeded, first error).
-    fn for_each_target(
+    /// Run `action` on each item (None: item is gone, skip it) and report the outcome in
+    /// `status`: `"<verb> <done><ok_tail>"`, or the failure count and first error.
+    fn batch<T>(
         &mut self,
-        targets: Vec<PathBuf>,
-        mut action: impl FnMut(&mut Self, usize) -> anyhow::Result<()>,
-    ) -> (usize, usize, Option<String>) {
+        items: Vec<T>,
+        verb: &str,
+        ok_tail: &str,
+        mut action: impl FnMut(&mut Self, T) -> Option<anyhow::Result<()>>,
+    ) {
         let (mut done, mut failed, mut first) = (0, 0, None);
-        for path in targets {
-            let Some(i) = self.sessions.iter().position(|s| s.path == path) else { continue };
-            match action(self, i) {
-                Ok(()) => done += 1,
-                Err(e) => {
+        for item in items {
+            match action(self, item) {
+                None => {}
+                Some(Ok(())) => done += 1,
+                Some(Err(e)) => {
                     failed += 1;
                     first.get_or_insert(format!("{e:#}"));
                 }
             }
         }
-        (done, failed, first)
+        self.status = match first {
+            None => format!("{verb} {done}{ok_tail}"),
+            Some(e) => format!("{verb} {done}, {failed} failed: {e}"),
+        };
+    }
+
+    fn index_of(&self, path: &Path) -> Option<usize> {
+        self.sessions.iter().position(|s| s.path == path)
     }
 
     fn trash_sessions(&mut self, targets: Vec<PathBuf>) {
-        let (done, failed, error) = self.for_each_target(targets, |m, i| {
-            sessions::trash(&m.root, &m.sessions[i])?;
-            let gone = m.sessions.remove(i);
-            m.selected.remove(&gone.path);
-            Ok(())
+        self.batch(targets, "trashed", " — tab to view / restore", |m, path| {
+            let i = m.index_of(&path)?;
+            Some(sessions::trash(&m.root, &m.sessions[i]).map(|()| {
+                m.sessions.remove(i);
+                m.selected.remove(&path);
+            }))
         });
-        self.status = match error {
-            None => format!("trashed {done} — tab to view / restore"),
-            Some(e) => format!("trashed {done}, {failed} failed: {e}"),
-        };
         self.reload_trash();
         self.refilter();
     }
 
     fn claim_sessions(&mut self, targets: Vec<PathBuf>) {
         let Some((account, org)) = self.me.clone() else { return };
-        let (done, failed, error) = self.for_each_target(targets, |m, i| {
-            sessions::set_owner(&m.root, &m.sessions[i], &account, &org)?;
-            m.sessions[i] = sessions::parse(&m.sessions[i].path)?;
-            Ok(())
+        self.batch(targets, "claimed", " session(s)", |m, path| {
+            let i = m.index_of(&path)?;
+            Some((|| {
+                sessions::set_owner(&m.root, &m.sessions[i], &account, &org)?;
+                m.sessions[i] = sessions::parse(&path)?;
+                Ok(())
+            })())
         });
-        self.status = match error {
-            None => format!("claimed {done} session(s)"),
-            Some(e) => format!("claimed {done}, {failed} failed: {e}"),
-        };
         // A claim keeps size and mtime, so the cache cannot notice it by itself.
         sessions::save_cache(&self.root, &self.sessions);
     }
 
     fn copy_resume(&mut self) {
         let Some(s) = self.cursor() else { return };
-        let command = format!("cd \"{}\" && claude --resume {}", s.cwd, s.uuid);
+        let command = resume_command(&s.cwd, &s.uuid);
         self.status = match copy_to_clipboard(&command) {
             Ok(()) => format!("copied: {command}"),
             Err(e) => format!("copy failed ({e}): {command}"),
         };
+    }
+}
+
+/// Command that resumes the session. Windows: `pushd`, which also switches drive and works in
+/// cmd, PowerShell 7 and Git Bash (`cd` does neither in cmd, `cd /d` breaks the other two).
+/// Elsewhere: a POSIX shell, single-quoted so `$` and backticks stay literal.
+fn resume_command(cwd: &str, uuid: &str) -> String {
+    if cfg!(windows) {
+        format!("pushd \"{cwd}\" && claude --resume {uuid}")
+    } else {
+        format!("cd '{}' && claude --resume {uuid}", cwd.replace('\'', r"'\''"))
     }
 }
 
@@ -695,11 +713,16 @@ fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
             .spawn();
         match spawned {
             Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(text.as_bytes())?;
-                }
-                child.wait()?;
-                return Ok(());
+                // Dropping stdin closes it, so the tool sees end of input.
+                let written = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(text.as_bytes()));
+                // A tool that runs but fails (wl-copy outside Wayland, xclip with no display)
+                // falls through to the next one.
+                let status = child.wait()?;
+                last = match written {
+                    Ok(()) if status.success() => return Ok(()),
+                    Ok(()) => std::io::Error::other(format!("{} exited with {status}", tool[0])),
+                    Err(e) => e,
+                };
             }
             Err(e) => last = e,
         }
@@ -831,6 +854,15 @@ mod tests {
     }
 
     #[test]
+    fn resume_command_quoting() {
+        if cfg!(windows) {
+            assert_eq!(resume_command(r"D:\proj", "id"), r#"pushd "D:\proj" && claude --resume id"#);
+        } else {
+            assert_eq!(resume_command("/home/u/a$b'c", "id"), r"cd '/home/u/a$b'\''c' && claude --resume id");
+        }
+    }
+
+    #[test]
     fn spans() {
         let (day, hour) = (86_400, 3_600);
         let good = [
@@ -894,6 +926,10 @@ mod tests {
         assert_eq!(shown(&mut m, "older:T30M, newer:T90M"), first);
         assert_eq!(shown(&mut m, "older:1D"), none);
         assert_eq!(shown(&mut m, "older:t30m, group:other"), other);
+        // Same-kind spans are alternatives, whatever their order.
+        assert_eq!(shown(&mut m, "older:T90M, older:T30M"), both);
+        assert_eq!(shown(&mut m, "older:T30M, older:T90M"), both);
+        assert_eq!(shown(&mut m, "newer:T3H, newer:T90M"), both);
         // A term that cannot be understood matches nothing and is reported, not a panic.
         assert_eq!(shown(&mut m, "regex:(unclosed"), none);
         assert_eq!(m.filter_error.as_deref(), Some("regex:(unclosed"));

@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: write # create the release
-  actions: write # dispatch publish.yml
 
 env:
   GH_TOKEN: ${{ github.token }}
@@ -71,8 +70,8 @@ jobs:
           targets: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo test
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target ${{ matrix.target }}
         env:
           # Static C runtime on Windows, so the exe needs no VC++ redistributable.
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
@@ -106,8 +105,3 @@ jobs:
           (cd dist && sha256sum ccsm-* > SHA256SUMS)
           gh release create "$TAG" dist/* --title "$TAG" --generate-notes --target "$GITHUB_SHA" \
             ${{ needs.plan.outputs.build != '' && '--prerelease' || '' }}
-      # A release made with the built-in token does not fire `on: release`, so hand over explicitly.
-      # Numbered pre-release builds are not published anywhere else.
-      - name: Hand over to publish.yml
-        if: needs.plan.outputs.build == ''
-        run: gh workflow run publish.yml --ref "$GITHUB_REF_NAME" -f tag="$TAG"

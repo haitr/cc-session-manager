@@ -7,10 +7,9 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
-    Widget, Wrap,
+    Block, Clear, LineGauge, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    StatefulWidget, Widget, Wrap,
 };
-use ratatui_braille_bar::BrailleBar;
 use ratatui_cheese::select::{Select, SelectOption, SelectStyles};
 use ratatui_cheese::theme::Palette;
 
@@ -229,11 +228,12 @@ fn loading(frame: &mut Frame, m: &mut Model, area: Rect) {
     .areas(row);
     frame.render_stateful_widget(&m.spinner, spin_area, &mut m.spinner_state);
     Widget::render(Line::styled(text, title(&m.palette)), text_area, frame.buffer_mut());
-    Widget::render(
-        BrailleBar::new(done as f64, total.max(1) as f64).fill_color(m.palette.primary),
-        bar,
-        frame.buffer_mut(),
-    );
+    let gauge = LineGauge::default()
+        .ratio((done as f64 / total.max(1) as f64).min(1.0))
+        .label("")
+        .filled_style(Style::default().fg(m.palette.primary))
+        .unfilled_style(dim(&m.palette));
+    Widget::render(gauge, bar, frame.buffer_mut());
 }
 
 /// Bordered, highlighted, self-scrolling list. cheese `Select` has no scroll offset, so long

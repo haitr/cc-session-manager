@@ -1,5 +1,5 @@
 //! Default host: full-screen terminal (alternate screen).
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
@@ -26,7 +26,7 @@ fn event_loop(terminal: &mut DefaultTerminal, model: &mut Model) -> Result<()> {
         model.spinner_state.tick(now - last);
         last = now;
 
-        if event::poll(Duration::from_millis(80))?
+        if event::poll(model.frame_interval())?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {

@@ -1,7 +1,7 @@
 //! `standalone` host: a self-contained egui + soft_ratatui window. The embedded FiraCode Nerd
 //! Font drives both the soft_ratatui cell rasterizer and egui's text, so the TUI renders
 //! identically without a host terminal.
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use eframe::egui; // egui is re-exported by eframe; not a direct dependency
@@ -93,8 +93,6 @@ impl EguiApp {
 
 impl eframe::App for EguiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Drain the scan worker and advance the spinner, same as the terminal loop.
-        self.model.apply();
         let now = Instant::now();
         self.model.spinner_state.tick(now - self.last);
         self.last = now;
@@ -116,6 +114,8 @@ impl eframe::App for EguiApp {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        // After the keys, so the preview already follows this frame's cursor move.
+        self.model.apply();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(DEFAULT_BG).inner_margin(egui::Margin::ZERO))
@@ -124,6 +124,6 @@ impl eframe::App for EguiApp {
                 ui.add(self.terminal.backend_mut());
             });
 
-        ui.ctx().request_repaint_after(Duration::from_millis(80));
+        ui.ctx().request_repaint_after(self.model.frame_interval());
     }
 }

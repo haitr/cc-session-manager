@@ -42,8 +42,22 @@ impl Session {
     // ponytail: a stale <pid>.json left by a crashed process keeps its session protected until
     // that file is gone; check the pid is alive if that ever bites.
     pub fn active(&self, live: &HashSet<String>) -> bool {
-        live.contains(&self.uuid) || self.mtime.elapsed().map(|d| d.as_secs() < ACTIVE_SECS).unwrap_or(true)
+        live.contains(&self.uuid) || recent(self.mtime)
     }
+}
+
+fn recent(mtime: SystemTime) -> bool {
+    mtime.elapsed().map(|d| d.as_secs() < ACTIVE_SECS).unwrap_or(true)
+}
+
+/// The guard before a write: `Session::active`, but with the mtime read from disk now, since
+/// `s.mtime` dates from the scan and may be hours old. Returns that fresh mtime.
+fn ensure_idle(root: &Path, s: &Session) -> Result<SystemTime> {
+    let mtime = fs::metadata(&s.path)?.modified()?;
+    if live_ids(root).contains(&s.uuid) || recent(mtime) {
+        bail!("{} is in use by Claude Code", s.uuid);
+    }
+    Ok(mtime)
 }
 
 pub struct TrashItem {
@@ -59,8 +73,12 @@ pub enum ScanEvent {
     Done,
 }
 
+/// `$CLAUDE_CONFIG_DIR` when set (Claude Code keeps everything there then), else `~/.claude`.
 pub fn claude_home() -> PathBuf {
-    std::env::home_dir().unwrap_or_default().join(".claude")
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".claude"))
 }
 
 fn trash_dir(root: &Path) -> PathBuf {
@@ -282,9 +300,7 @@ pub fn current_account(root: &Path) -> Option<(String, String)> {
 /// so the transcript is never truncated in place. The mtime is kept, so the session neither
 /// jumps to the top of the list nor starts counting as recently active.
 pub fn set_owner(root: &Path, s: &Session, account: &str, org: &str) -> Result<usize> {
-    if s.active(&live_ids(root)) {
-        bail!("{} is in use by Claude Code", s.uuid);
-    }
+    let mtime = ensure_idle(root, s)?;
     let tmp = s.path.with_extension("jsonl.ccsm-tmp");
     let result = (|| -> Result<usize> {
         let mut reader = BufReader::new(File::open(&s.path)?);
@@ -312,7 +328,9 @@ pub fn set_owner(root: &Path, s: &Session, account: &str, org: &str) -> Result<u
         }
         let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
-        file.set_modified(s.mtime)?;
+        file.set_modified(mtime)?;
+        // Keep the original's permissions (e.g. owner-only), not the temp file's defaults.
+        file.set_permissions(fs::metadata(&s.path)?.permissions())?;
         drop(file);
         if changed > 0 {
             fs::rename(&tmp, &s.path).context("replacing transcript")?;
@@ -329,9 +347,7 @@ pub fn set_owner(root: &Path, s: &Session, account: &str, org: &str) -> Result<u
 // ponytail: plain rename, so the trash must sit on the same volume as the store (it does:
 // both live under the Claude home). A copy+delete fallback is where data loss would hide.
 pub fn trash(root: &Path, s: &Session) -> Result<()> {
-    if s.active(&live_ids(root)) {
-        bail!("{} is in use by Claude Code", s.uuid);
-    }
+    ensure_idle(root, s)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let dir = trash_dir(root).join(format!("{now}-{}", s.uuid));
     fs::create_dir_all(trash_dir(root))?;
@@ -383,9 +399,14 @@ pub fn restore(item: &TrashItem) -> Result<()> {
     if let Some(parent) = item.original.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::rename(item.dir.join("session.jsonl"), &item.original)?;
-    if item.dir.join("artifacts").is_dir() {
-        fs::rename(item.dir.join("artifacts"), artifacts)?;
+    let moved = item.dir.join("session.jsonl");
+    fs::rename(&moved, &item.original)?;
+    if item.dir.join("artifacts").is_dir()
+        && let Err(e) = fs::rename(item.dir.join("artifacts"), artifacts)
+    {
+        // Put the transcript back so the trash item stays whole and listed.
+        fs::rename(&item.original, &moved).context("rolling back transcript")?;
+        return Err(anyhow::Error::from(e).context("moving artifacts"));
     }
     fs::remove_dir_all(&item.dir)?;
     Ok(())
@@ -503,10 +524,21 @@ pub(crate) mod tests {
         assert_eq!(current_account(&root), None);
         fs::write(root.join(".claude.json"), ACCOUNT_JSON).unwrap();
         let (account, org) = current_account(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            backdate(&path, OLD);
+        }
         let before = parse(&path).unwrap();
         assert_eq!(before.owner.as_deref(), Some("someone-else"));
 
         assert_eq!(set_owner(&root, &before, &account, &org).unwrap(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); // stays private
+        }
         let after = parse(&path).unwrap();
         assert_eq!(after.owner.as_deref(), Some("me"));
         assert_eq!(after.mtime, before.mtime);
@@ -611,5 +643,12 @@ here")); // line breaks kept
         fs::write(root.join("sessions").join("42.json"), format!(r#"{{"pid":42,"sessionId":"{UUID}"}}"#)).unwrap();
         assert!(trash(&root, &parse(&path).unwrap()).is_err());
         assert!(path.exists() && list_trash(&root).is_empty());
+
+        // Parsed while old, written to since: the guard reads the disk, not the stale mtime.
+        let (root, path) = fixture("stale", &[OWNER_LINE], OLD);
+        let s = parse(&path).unwrap();
+        backdate(&path, Duration::ZERO);
+        assert!(trash(&root, &s).is_err() && set_owner(&root, &s, "me", "my-org").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), OWNER_LINE);
     }
 }

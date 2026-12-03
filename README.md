@@ -58,7 +58,7 @@ Metadata cached; only changed transcripts re-read. One small static binary.
 - **Bulk actions**: `space` / `a` select, then trash, restore or delete
 - **Filter**: text, regex, folder, idle time, in one line
 - **Change owner**: claim sessions recorded under another account
-- **Resume**: `y` copies `cd <cwd> && claude --resume <id>`
+- **Resume**: `y` copies `cd <cwd> && claude --resume <id>` (`pushd` on Windows)
 - **Themes**: dark, light, charm, ocean, sunset
 - **Standalone window**: same UI in egui (`--features standalone`)
 
@@ -89,7 +89,7 @@ Grab your archive from [Releases](https://github.com/haitr/claude-code-session-m
 | `/` | filter (see below) |
 | `d` | move selection (or cursor row) to trash, with confirm |
 | `c` | change owner of selection (or cursor row) to the signed-in account, with confirm |
-| `y` | copy `cd <cwd> && claude --resume <id>` |
+| `y` | copy `cd <cwd> && claude --resume <id>`; on Windows `pushd <cwd> && ...` (works in cmd, PowerShell 7, Git Bash) |
 | `tab` | trash view: `space` / `a` select, `r` restore, `x` delete forever (selection, or cursor row) |
 | `t` | next colour theme (dark, light, charm, ocean, sunset; not remembered) |
 | `?` | key guide |
@@ -131,6 +131,7 @@ Folder tabs show only folders with matches.
 
 <img src="./assets/flow.svg" alt="Sessions move to the trash with d, come back with r, and are deleted for good only with x in the trash view" width="100%" />
 
+- Data folder: `$CLAUDE_CONFIG_DIR` when set, else `~/.claude` (written `~/.claude` below).
 - Trash = move into `~/.claude/.session-cleaner-trash`. Nothing deleted until `x` in trash view.
 - `●` = live session: owned by a running Claude Code process, or written in the last 10 minutes. Cannot be trashed
   or re-owned.
@@ -141,7 +142,7 @@ Folder tabs show only folders with matches.
 
 ## Build from source
 
-Rust + [ratatui](https://ratatui.rs) / ratatui-cheese / ratatui-braille-bar.
+Rust + [ratatui](https://ratatui.rs) / ratatui-cheese.
 
 ```
 cargo run                        # full-screen terminal UI
@@ -152,10 +153,9 @@ cargo test
 <details>
 <summary><b>Releasing</b></summary>
 
-- Manual. Bump `version` in `Cargo.toml`, push, then Actions → release → Run workflow: builds Windows / macOS /
+- Manual. Bump `version` in `Cargo.toml`, commit it with the updated `Cargo.lock` (builds use `--locked`), push, then Actions → release → Run workflow: builds Windows / macOS /
   Linux, publishes `v<version>`. No-op if that version is already released.
 - Tick **pre-release**: publishes numbered `v<version>+<run number>` instead (`ccsm --version` shows it).
-- `publish.yml` runs after a proper release to feed package channels; none configured yet.
 
 </details>
 
@@ -163,8 +163,7 @@ cargo test
 
 - Idea: [claude-code-session-cleaner](https://github.com/ihoooohi/claude-code-session-cleaner) by ihoooohi. `ccsm` is
   a separate Rust implementation.
-- Built on [ratatui](https://github.com/ratatui/ratatui), [ratatui-cheese](https://crates.io/crates/ratatui-cheese),
-  [ratatui-braille-bar](https://crates.io/crates/ratatui-braille-bar).
+- Built on [ratatui](https://github.com/ratatui/ratatui) and [ratatui-cheese](https://crates.io/crates/ratatui-cheese).
 - Standalone window embeds [FiraCode Nerd Font](https://www.nerdfonts.com).
 
 ## License

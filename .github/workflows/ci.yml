@@ -12,9 +12,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
+      - run: cargo test --locked
 
-  # Terminal build only: the `standalone` feature needs GUI system libraries.
+  # The egui window. Built on Windows, which needs no extra GUI system libraries for it.
+  standalone:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked --features standalone
+
+  # Terminal build only: the `standalone` feature needs GUI system libraries on Linux.
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -22,4 +30,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
