@@ -303,35 +303,20 @@ pub fn set_owner(root: &Path, s: &Session, account: &str, org: &str) -> Result<u
     let mtime = ensure_idle(root, s)?;
     let tmp = s.path.with_extension("jsonl.ccsm-tmp");
     let result = (|| -> Result<usize> {
-        let mut reader = BufReader::new(File::open(&s.path)?);
-        let mut out = BufWriter::new(File::create(&tmp)?);
-        let (mut buf, mut changed) = (Vec::new(), 0);
-        while reader.read_until(b'\n', &mut buf)? != 0 {
-            let record = std::str::from_utf8(&buf)
+        let changed = rewrite_lines(&s.path, &tmp, mtime, |line| {
+            let mut v = std::str::from_utf8(line)
                 .ok()
                 .filter(|line| line.contains(OWNER))
                 .and_then(|line| serde_json::from_str::<Value>(line).ok())
-                .filter(|v| v["type"] == "session-owner");
-            match record {
-                Some(mut v) => {
-                    v["accountUuid"] = account.into();
-                    v["organizationUuid"] = org.into();
-                    serde_json::to_writer(&mut out, &v)?;
-                    if buf.ends_with(b"\n") {
-                        out.write_all(b"\n")?;
-                    }
-                    changed += 1;
-                }
-                None => out.write_all(&buf)?,
+                .filter(|v| v["type"] == "session-owner")?;
+            v["accountUuid"] = account.into();
+            v["organizationUuid"] = org.into();
+            let mut out = serde_json::to_vec(&v).ok()?;
+            if line.ends_with(b"\n") {
+                out.push(b'\n');
             }
-            buf.clear();
-        }
-        let file = out.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        file.set_modified(mtime)?;
-        // Keep the original's permissions (e.g. owner-only), not the temp file's defaults.
-        file.set_permissions(fs::metadata(&s.path)?.permissions())?;
-        drop(file);
+            Some(out)
+        })?;
         if changed > 0 {
             fs::rename(&tmp, &s.path).context("replacing transcript")?;
         }
@@ -341,6 +326,70 @@ pub fn set_owner(root: &Path, s: &Session, account: &str, org: &str) -> Result<u
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Copy `src` into `tmp` line by line, writing `edit(line)` in place of a line when it returns
+/// Some (the line includes its `\n`, if any). The copy gets `mtime` and the original's
+/// permissions (e.g. owner-only), not the temp file's defaults. Returns how many lines changed.
+fn rewrite_lines(
+    src: &Path,
+    tmp: &Path,
+    mtime: SystemTime,
+    mut edit: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+) -> Result<usize> {
+    let mut reader = BufReader::new(File::open(src)?);
+    let mut out = BufWriter::new(File::create(tmp)?);
+    let (mut buf, mut changed) = (Vec::new(), 0);
+    while reader.read_until(b'\n', &mut buf)? != 0 {
+        match edit(&buf) {
+            Some(new) => {
+                out.write_all(&new)?;
+                changed += 1;
+            }
+            None => out.write_all(&buf)?,
+        }
+        buf.clear();
+    }
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    file.set_modified(mtime)?;
+    file.set_permissions(fs::metadata(src)?.permissions())?;
+    Ok(changed)
+}
+
+/// Move a session (and its sibling artifacts dir) into project folder `dest_dir`, pointing its
+/// recorded `cwd` at `new_cwd` so the row, the tab and `claude --resume` follow it. Never
+/// overwrites; the mtime is kept; the original is removed only once the copy is in place.
+/// Returns the new transcript path.
+// ponytail: matches `"cwd":"<old>"` as serde_json writes it; a cwd escaped another way (e.g.
+// `\/`) is left as is. Plain rename for the artifacts, same volume as `trash`.
+pub fn move_session(root: &Path, s: &Session, dest_dir: &Path, new_cwd: &str) -> Result<PathBuf> {
+    let mtime = ensure_idle(root, s)?;
+    let new = dest_dir.join(s.path.file_name().context("session has no file name")?);
+    let (artifacts, new_artifacts) = (s.path.with_extension(""), new.with_extension(""));
+    if new.exists() || new_artifacts.exists() {
+        bail!("{} already exists", new.display());
+    }
+    let old_field = format!("\"cwd\":{}", serde_json::to_string(&s.cwd)?);
+    let new_field = format!("\"cwd\":{}", serde_json::to_string(new_cwd)?);
+    let tmp = new.with_extension("jsonl.ccsm-tmp");
+    let copied = rewrite_lines(&s.path, &tmp, mtime, |line| {
+        let text = std::str::from_utf8(line).ok().filter(|text| text.contains(&old_field))?;
+        Some(text.replace(&old_field, &new_field).into_bytes())
+    })
+    .and_then(|_| fs::rename(&tmp, &new).context("placing transcript"));
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if artifacts.is_dir()
+        && let Err(e) = fs::rename(&artifacts, &new_artifacts)
+    {
+        let _ = fs::remove_file(&new); // the original is still in place
+        return Err(anyhow::Error::from(e).context("moving artifacts"));
+    }
+    fs::remove_file(&s.path).context("removing original transcript")?;
+    Ok(new)
 }
 
 /// Move a session (and its sibling artifacts dir) into the trash.
@@ -560,6 +609,53 @@ pub(crate) mod tests {
         let (root, path) = fixture("owner-active", &[OWNER_LINE], Duration::ZERO);
         assert!(set_owner(&root, &parse(&path).unwrap(), "me", "my-org").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), OWNER_LINE);
+    }
+
+    #[test]
+    fn move_between_folders() {
+        let asst = r#"{"type":"assistant","cwd":"D:\\proj","message":{"content":"ok"}}"#;
+        let (root, path) = fixture("move", &[OWNER_LINE, USER_LINE, asst], OLD);
+        let artifacts = path.with_extension("");
+        fs::create_dir_all(artifacts.join("subagents")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            backdate(&path, OLD);
+        }
+        let dest = root.join("projects").join("D--other");
+        fs::create_dir_all(&dest).unwrap();
+        let before = parse(&path).unwrap();
+
+        // A file already at the target blocks the move and changes nothing.
+        let blocker = dest.join(path.file_name().unwrap());
+        fs::write(&blocker, "x").unwrap();
+        assert!(move_session(&root, &before, &dest, "D:\\other").is_err());
+        assert!(path.exists() && artifacts.exists());
+        fs::remove_file(&blocker).unwrap();
+
+        let new = move_session(&root, &before, &dest, "D:\\other").unwrap();
+        assert_eq!(new, blocker);
+        assert!(!path.exists() && !artifacts.exists() && new.with_extension("").join("subagents").is_dir());
+        let after = parse(&new).unwrap();
+        assert_eq!((after.cwd.as_str(), after.mtime, after.label.as_str()), ("D:\\other", before.mtime, "first prompt here"));
+        let text = fs::read_to_string(&new).unwrap();
+        assert_eq!(text.lines().next(), Some(OWNER_LINE)); // lines without the cwd stay byte-identical
+        assert_eq!(text.lines().count(), 3);
+        assert!(!text.contains("D:\\\\proj") && !text.ends_with('\n'));
+        assert!(!new.with_extension("jsonl.ccsm-tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // In-use sessions stay put.
+        let (root, path) = fixture("move-active", &[USER_LINE], Duration::ZERO);
+        let dest = root.join("projects").join("D--other");
+        fs::create_dir_all(&dest).unwrap();
+        assert!(move_session(&root, &parse(&path).unwrap(), &dest, "D:\\other").is_err());
+        assert!(path.exists());
     }
 
     #[test]

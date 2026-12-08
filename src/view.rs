@@ -1,5 +1,5 @@
 //! Draw the current stage. Shared by the terminal and standalone hosts.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use ratatui::Frame;
@@ -49,6 +49,9 @@ pub fn view(frame: &mut Frame, m: &mut Model) {
             format!("Change owner of {} session(s) to the signed-in account?", targets.len()),
             ["Cancel", "Change owner"],
         )),
+        Stage::Confirm(Pending::Move { targets, name, .. }) => {
+            Some((format!("Move {} session(s) to {name}?", targets.len()), ["Cancel", "Move"]))
+        }
         Stage::Confirm(Pending::Purge(dirs)) => Some((
             format!("Delete {} trashed session(s) permanently? This cannot be undone.", dirs.len()),
             ["Cancel", "Delete forever"],
@@ -58,6 +61,7 @@ pub fn view(frame: &mut Frame, m: &mut Model) {
     let hint = match (&question, &m.stage) {
         (Some(_), _) => "↑↓ move · enter choose · esc cancel",
         (_, Stage::Loading) => "esc quit",
+        (_, Stage::MoveTo(_)) => "↑↓ move · enter choose · esc cancel",
         (_, Stage::Filter) => "type to filter · ↑↓ move · ←→ folder · enter keep · esc clear · ? in browse for syntax",
         (_, Stage::Detail) => "↑↓ scroll · pgup/pgdn page · home/end · y copy resume · esc close",
         (_, Stage::Trash) => "↑↓ move · space select · a all · r restore · x delete forever · tab/esc back",
@@ -75,6 +79,11 @@ pub fn view(frame: &mut Frame, m: &mut Model) {
         }
         (_, Stage::Loading) => loading(frame, m, body),
         (_, Stage::Trash) => trash(frame, m, body),
+        (_, Stage::MoveTo(targets)) => {
+            let heading = format!(" move {} session(s) to … ", targets.len());
+            let items = m.move_dests.iter().map(|(_, cwd, name)| ListItem::new(format!("{name:<20} {cwd}"))).collect();
+            list(frame, body, heading, items, &mut m.move_list, &m.palette);
+        }
         (_, Stage::Detail) => {
             browse(frame, m, body);
             detail(frame, m, body);
@@ -86,7 +95,7 @@ pub fn view(frame: &mut Frame, m: &mut Model) {
     if actions {
         let badge = Style::default().fg(m.palette.on_highlight).bg(m.palette.highlight);
         let line = Line::from(vec![
-            Span::styled("d trash · c claim owner · y copy resume · t theme · ? all keys · esc quit · ", dim(&m.palette)),
+            Span::styled("d trash · m move · c claim owner · y copy resume · t theme · ? all keys · esc quit · ", dim(&m.palette)),
             Span::styled(format!(" tab Trash {} ", m.trash.len()), badge),
         ]);
         Widget::render(line, actions_area, frame.buffer_mut());
@@ -108,6 +117,7 @@ const KEYS: &[(&str, &str)] = &[
     ("enter", "open transcript"),
     ("/", "filter"),
     ("d", "move selection to trash"),
+    ("m", "move selection to another folder"),
     ("c", "change owner to you"),
     ("y", "copy resume command"),
     ("tab", "trash view"),
@@ -174,14 +184,30 @@ fn stats_row(frame: &mut Frame, m: &Model, area: Rect) {
 }
 
 /// Folder tabs. Drawing starts at the latest tab that still leaves the active one on screen.
+/// A tab holding selected sessions shows how many: `name(3)`; `[all]` shows the total.
 fn group_row(frame: &mut Frame, m: &Model, area: Rect) {
-    let labels = m.group_labels();
+    let mut counts: HashMap<&Path, usize> = HashMap::new();
+    for dir in m.selected.iter().filter_map(|path| path.parent()) {
+        *counts.entry(dir).or_default() += 1;
+    }
+    let labels: Vec<String> = m
+        .group_labels()
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let n = match i.checked_sub(1) {
+                None => m.selected.len(),
+                Some(g) => counts.get(m.groups[g].as_path()).copied().unwrap_or(0),
+            };
+            if n > 0 { format!("{label}({n})") } else { label.to_string() }
+        })
+        .collect();
     let width = |label: &str| Line::raw(label).width() + 2;
     let mut start = m.group;
-    let mut used = width(labels[start]);
-    while start > 0 && used + width(labels[start - 1]) <= area.width as usize {
+    let mut used = width(&labels[start]);
+    while start > 0 && used + width(&labels[start - 1]) <= area.width as usize {
         start -= 1;
-        used += width(labels[start]);
+        used += width(&labels[start]);
     }
     let spans: Vec<Span> = labels
         .iter()

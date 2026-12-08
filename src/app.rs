@@ -156,6 +156,8 @@ pub enum Pending {
     Claim(Vec<PathBuf>),
     /// Trash item dirs to delete for good.
     Purge(Vec<PathBuf>),
+    /// Session paths to move into project folder `dir`, recording `cwd`; `name` is its tab label.
+    Move { targets: Vec<PathBuf>, dir: PathBuf, cwd: String, name: String },
 }
 
 pub enum Stage {
@@ -165,6 +167,8 @@ pub enum Stage {
     /// Full transcript of the cursor session, drawn over the list.
     Detail,
     Trash,
+    /// Picking the folder to move these session paths to.
+    MoveTo(Vec<PathBuf>),
     Confirm(Pending),
 }
 
@@ -196,6 +200,9 @@ pub struct Model {
     /// Selected trash items, by their dir.
     pub trash_selected: HashSet<PathBuf>,
     pub choice:        SelectState,
+    /// Folders `m` can move to: `(dir, cwd, name)`, most recently used first.
+    pub move_dests:    Vec<(PathBuf, String, String)>,
+    pub move_list:     ListState,
     pub preview:       Vec<(bool, String)>,
     preview_for:       Option<PathBuf>,
     pub detail:        Vec<(bool, String)>,
@@ -287,6 +294,8 @@ impl Model {
             trash_list: ListState::default(),
             trash_selected: HashSet::new(),
             choice: choice(2),
+            move_dests: Vec::new(),
+            move_list: ListState::default(),
             preview: Vec::new(),
             preview_for: None,
             detail: Vec::new(),
@@ -407,6 +416,7 @@ impl Model {
             Stage::Filter => self.filter_key(code),
             Stage::Detail => self.detail_key(code),
             Stage::Trash => self.trash_view(code),
+            Stage::MoveTo(_) => self.move_key(code),
             Stage::Confirm(_) => self.confirm(code),
         }
     }
@@ -437,6 +447,7 @@ impl Model {
             KeyCode::Char('/') => self.stage = Stage::Filter,
             KeyCode::Char('d') => self.ask_trash(),
             KeyCode::Char('c') => self.ask_claim(),
+            KeyCode::Char('m') => self.ask_move(),
             KeyCode::Char('y') => self.copy_resume(),
             // ponytail: theme lasts for this run only; persist the name if that gets annoying.
             KeyCode::Char('t') => {
@@ -540,6 +551,51 @@ impl Model {
         }
     }
 
+    fn ask_move(&mut self) {
+        let targets = self.targets(|_, _| true);
+        if targets.is_empty() {
+            self.status = "nothing to move (sessions in use are protected)".into();
+            return;
+        }
+        // Every folder with a session, filtered out or not, named after its newest session;
+        // a folder that already holds every target is no destination.
+        let mut seen = HashSet::new();
+        self.move_dests = self
+            .sessions
+            .iter()
+            .filter_map(|s| Some((s.path.parent()?, s)))
+            .filter(|(dir, _)| seen.insert(*dir))
+            .filter(|(dir, _)| !targets.iter().all(|t| t.parent() == Some(*dir)))
+            .map(|(dir, s)| (dir.to_path_buf(), s.cwd.clone(), project(s).to_string()))
+            .collect();
+        if self.move_dests.is_empty() {
+            self.status = "no other folder to move to".into();
+            return;
+        }
+        self.move_list = ListState::default().with_selected(Some(0));
+        self.stage = Stage::MoveTo(targets);
+    }
+
+    fn move_key(&mut self, code: KeyCode) {
+        if list_key(code, &mut self.move_list, self.move_dests.len()) {
+            return;
+        }
+        match code {
+            KeyCode::Enter => {
+                let Some((dir, cwd, name)) = self.move_list.selected().and_then(|i| self.move_dests.get(i)).cloned()
+                else {
+                    return;
+                };
+                if let Stage::MoveTo(targets) = std::mem::replace(&mut self.stage, Stage::Browse) {
+                    self.choice = choice(2);
+                    self.stage = Stage::Confirm(Pending::Move { targets, dir, cwd, name });
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.stage = Stage::Browse,
+            _ => {}
+        }
+    }
+
     fn trash_view(&mut self, code: KeyCode) {
         if list_key(code, &mut self.trash_list, self.trash.len()) {
             return;
@@ -606,6 +662,7 @@ impl Model {
         match std::mem::replace(&mut self.stage, Stage::Browse) {
             Stage::Confirm(Pending::Trash(targets)) if yes => self.trash_sessions(targets),
             Stage::Confirm(Pending::Claim(targets)) if yes => self.claim_sessions(targets),
+            Stage::Confirm(Pending::Move { targets, dir, cwd, .. }) if yes => self.move_sessions(targets, &dir, &cwd),
             Stage::Confirm(Pending::Purge(dirs)) => {
                 if yes {
                     self.empty_trash(dirs, false);
@@ -655,6 +712,24 @@ impl Model {
             }))
         });
         self.reload_trash();
+        self.refilter();
+    }
+
+    fn move_sessions(&mut self, targets: Vec<PathBuf>, dir: &Path, cwd: &str) {
+        self.batch(targets, "moved", " session(s)", |m, path| {
+            let i = m.index_of(&path)?;
+            if path.parent() == Some(dir) {
+                return None;
+            }
+            Some((|| {
+                let new = sessions::move_session(&m.root, &m.sessions[i], dir, cwd)?;
+                m.selected.remove(&path);
+                m.sessions[i] = sessions::parse(&new)?;
+                Ok(())
+            })())
+        });
+        // The mtime is kept, so the order stands. Paths changed: save so the next launch need not re-parse.
+        sessions::save_cache(&self.root, &self.sessions);
         self.refilter();
     }
 
@@ -955,9 +1030,10 @@ mod tests {
         assert!(guide.contains("toggle selection") && !guide.contains("regex:<pattern>"), "{guide}");
         m.handle(KeyCode::Down);
         m.handle(KeyCode::Down);
+        m.handle(KeyCode::Down);
         m.handle(KeyCode::PageDown);
         let guide = screen_sized(&mut m, 60, 12);
-        assert!(m.help && m.help_scroll == 12 && guide.contains("regex:<pattern>"), "{guide}");
+        assert!(m.help && m.help_scroll == 13 && guide.contains("regex:<pattern>"), "{guide}");
         m.handle(KeyCode::PageDown);
         m.handle(KeyCode::PageDown);
         m.handle(KeyCode::PageDown);
@@ -988,6 +1064,44 @@ mod tests {
         m.handle(KeyCode::Right);
         assert_eq!((m.group, m.filter.as_str(), m.visible.len()), (1, "", 1));
         assert!(matches!(m.stage, Stage::Filter));
+    }
+
+    #[test]
+    fn move_to_folder_and_tab_counts() {
+        let (root, path, second) = two_folders("move-tabs");
+        let mut m = loaded(root);
+        assert!(screen(&mut m).contains(" [all]  proj  other "));
+
+        // The selection count shows on [all] and on the folder holding it.
+        m.handle(KeyCode::Char(' '));
+        assert!(screen(&mut m).contains(" [all](1)  proj(1)  other "));
+
+        // Picker offers only the other folder; esc and a declined confirm change nothing.
+        m.handle(KeyCode::Char('m'));
+        assert!(matches!(m.stage, Stage::MoveTo(_)));
+        assert_eq!(m.move_dests.iter().map(|d| d.2.as_str()).collect::<Vec<_>>(), vec!["other"]);
+        m.handle(KeyCode::Esc);
+        assert!(matches!(m.stage, Stage::Browse));
+        m.handle(KeyCode::Char('m'));
+        m.handle(KeyCode::Enter);
+        assert!(screen(&mut m).contains("Move 1 session(s) to other?"));
+        m.handle(KeyCode::Char('n'));
+        assert!(path.exists() && matches!(m.stage, Stage::Browse));
+
+        m.handle(KeyCode::Char('m'));
+        m.handle(KeyCode::Enter);
+        m.handle(KeyCode::Char('y'));
+        let moved = second.parent().unwrap().join(path.file_name().unwrap());
+        assert!(!path.exists() && moved.exists() && m.selected.is_empty(), "{}", m.status);
+        assert_eq!(m.status, "moved 1 session(s)");
+        assert_eq!(m.group_labels(), vec!["[all]", "other"]);
+        assert_eq!(sessions::parse(&moved).unwrap().cwd, "D:\\other");
+        assert!(m.sessions.iter().all(|s| project(s) == "other"));
+
+        // Everything is in one folder now: nowhere left to go.
+        m.handle(KeyCode::Char('a'));
+        m.handle(KeyCode::Char('m'));
+        assert_eq!((matches!(m.stage, Stage::Browse), m.status.as_str()), (true, "no other folder to move to"));
     }
 
     /// Two folders, one session owned by another account: selection, groups, detail, claim.

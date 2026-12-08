@@ -38,7 +38,7 @@ restores them.
 
 ### 🔒 Guarded
 
-Live sessions locked. Trash, change owner and delete forever all confirm first.
+Live sessions locked. Trash, move, change owner and delete forever all confirm first.
 
 </td>
 <td width="33%" valign="top">
@@ -88,6 +88,7 @@ Grab your archive from [Releases](https://github.com/haitr/claude-code-session-m
 | `enter` | open full transcript over the list (`↑↓` `PgUp PgDn` `Home End` scroll, `esc` close) |
 | `/` | filter (see below) |
 | `d` | move selection (or cursor row) to trash, with confirm |
+| `m` | move selection (or cursor row) to another project folder, rewriting its recorded cwd, with confirm |
 | `c` | change owner of selection (or cursor row) to the signed-in account, with confirm |
 | `y` | copy `cd <cwd> && claude --resume <id>`; on Windows `pushd <cwd> && ...` (works in cmd, PowerShell 7, Git Bash) |
 | `tab` | trash view: `space` / `a` select, `r` restore, `x` delete forever (selection, or cursor row) |
