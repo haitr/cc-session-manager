@@ -13,7 +13,7 @@ use ratatui::widgets::{
 use ratatui_cheese::select::{Select, SelectOption, SelectStyles};
 use ratatui_cheese::theme::Palette;
 
-use crate::app::{Model, Pending, Stage, project};
+use crate::app::{Hits, Model, Pending, Stage, project};
 use crate::sessions::{age, human_size};
 
 fn title(p: &Palette) -> Style {
@@ -26,6 +26,8 @@ fn dim(p: &Palette) -> Style {
 
 pub fn view(frame: &mut Frame, m: &mut Model) {
     let area = frame.area();
+    // Clickable areas are re-recorded each draw, so nothing from another stage catches clicks.
+    m.hits = Hits::default();
     let [stats, groups, info, body, help] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -36,7 +38,8 @@ pub fn view(frame: &mut Frame, m: &mut Model) {
     .areas(area);
 
     stats_row(frame, m, stats);
-    group_row(frame, m, groups);
+    m.hits.tabs = group_row(frame, m, groups);
+    m.hits.tab_row = groups.y;
     info_row(frame, m, info);
 
     // A pending question replaces the body with a cheese Select.
@@ -76,13 +79,15 @@ pub fn view(frame: &mut Frame, m: &mut Model) {
                 .cursor_indicator("›")
                 .styles(SelectStyles::from_palette(&m.palette));
             StatefulWidget::render(&select, body, frame.buffer_mut(), &mut m.choice);
+            m.hits.options = Some(body);
         }
         (_, Stage::Loading) => loading(frame, m, body),
         (_, Stage::Trash) => trash(frame, m, body),
         (_, Stage::MoveTo(targets)) => {
             let heading = format!(" move {} session(s) to … ", targets.len());
             let items = m.move_dests.iter().map(|(_, cwd, name)| ListItem::new(format!("{name:<20} {cwd}"))).collect();
-            list(frame, body, heading, items, &mut m.move_list, &m.palette);
+            m.hits.list = list(frame, body, heading, items, &mut m.move_list, &m.palette);
+            m.hits.list_offset = m.move_list.offset();
         }
         (_, Stage::Detail) => {
             browse(frame, m, body);
@@ -135,6 +140,12 @@ const KEYS: &[(&str, &str)] = &[
     ("← →", "previous / next folder"),
     ("enter  esc", "keep / clear"),
     ("", ""),
+    ("", "MOUSE"),
+    ("click", "move cursor / switch folder / answer"),
+    ("click [ ]", "toggle selection"),
+    ("double-click", "open transcript / pick folder"),
+    ("wheel", "scroll"),
+    ("", ""),
     ("", "TRANSCRIPT"),
     ("↑ ↓  PgUp PgDn", "scroll"),
     ("Home  End", "top / bottom"),
@@ -185,7 +196,8 @@ fn stats_row(frame: &mut Frame, m: &Model, area: Rect) {
 
 /// Folder tabs. Drawing starts at the latest tab that still leaves the active one on screen.
 /// A tab holding selected sessions shows how many: `name(3)`; `[all]` shows the total.
-fn group_row(frame: &mut Frame, m: &Model, area: Rect) {
+/// Returns each drawn tab as `(x start, x end, group)`.
+fn group_row(frame: &mut Frame, m: &Model, area: Rect) -> Vec<(u16, u16, usize)> {
     let mut counts: HashMap<&Path, usize> = HashMap::new();
     for dir in m.selected.iter().filter_map(|path| path.parent()) {
         *counts.entry(dir).or_default() += 1;
@@ -222,7 +234,18 @@ fn group_row(frame: &mut Frame, m: &Model, area: Rect) {
             Span::styled(format!(" {label} "), style)
         })
         .collect();
+    let mut x = area.x;
+    let tabs = spans
+        .iter()
+        .zip(start..)
+        .map(|(span, group)| {
+            let begin = x;
+            x = x.saturating_add(span.width() as u16);
+            (begin, x.min(area.right()), group)
+        })
+        .collect();
     Widget::render(Line::from(spans), area, frame.buffer_mut());
+    tabs
 }
 
 fn info_row(frame: &mut Frame, m: &Model, area: Rect) {
@@ -263,8 +286,8 @@ fn loading(frame: &mut Frame, m: &mut Model, area: Rect) {
 }
 
 /// Bordered, highlighted, self-scrolling list. cheese `Select` has no scroll offset, so long
-/// lists use ratatui's `List` plus a scrollbar.
-fn list(frame: &mut Frame, area: Rect, heading: String, items: Vec<ListItem>, state: &mut ListState, p: &Palette) {
+/// lists use ratatui's `List` plus a scrollbar. Returns the rows area, for clicks.
+fn list(frame: &mut Frame, area: Rect, heading: String, items: Vec<ListItem>, state: &mut ListState, p: &Palette) -> Rect {
     let block = Block::bordered().border_style(dim(p)).title(heading);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -272,8 +295,10 @@ fn list(frame: &mut Frame, area: Rect, heading: String, items: Vec<ListItem>, st
     let widget = List::new(items)
         .highlight_style(Style::default().fg(p.on_highlight).bg(p.highlight))
         .highlight_symbol("› ");
-    frame.render_stateful_widget(widget, list_area(inner, len), state);
+    let rows = list_area(inner, len);
+    frame.render_stateful_widget(widget, rows, state);
     scrollbar(frame, inner, len, state.offset());
+    rows
 }
 
 /// Transcript lines: speaker tag on the first line of each message, blank separator after.
@@ -312,7 +337,8 @@ fn browse(frame: &mut Frame, m: &mut Model, area: Rect) {
         m.visible.len(),
         m.selected.len()
     );
-    list(frame, left, heading, items, &mut m.list, &m.palette);
+    m.hits.list = list(frame, left, heading, items, &mut m.list, &m.palette);
+    m.hits.list_offset = m.list.offset();
 
     let heading = m
         .cursor()
@@ -369,7 +395,8 @@ fn trash(frame: &mut Frame, m: &mut Model, area: Rect) {
         })
         .collect();
     let heading = format!(" trash · {} item(s) · {} selected ", m.trash.len(), m.trash_selected.len());
-    list(frame, area, heading, items, &mut m.trash_list, &m.palette);
+    m.hits.list = list(frame, area, heading, items, &mut m.trash_list, &m.palette);
+    m.hits.list_offset = m.trash_list.offset();
 }
 
 /// Area left for a list: `area` minus the scrollbar column when `len` overflows it.

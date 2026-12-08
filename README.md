@@ -59,6 +59,7 @@ Metadata cached; only changed transcripts re-read. One small static binary.
 - **Filter**: text, regex, folder, idle time, in one line
 - **Change owner**: claim sessions recorded under another account
 - **Resume**: `y` copies `cd <cwd> && claude --resume <id>` (`pushd` on Windows)
+- **Mouse**: click rows, `[ ]` marks, folder tabs and confirm buttons; double-click opens; wheel scrolls (Shift+drag still selects text in most terminals)
 - **Themes**: dark, light, charm, ocean, sunset
 - **Standalone window**: same UI in egui (`--features standalone`)
 

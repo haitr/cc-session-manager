@@ -4,8 +4,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::ListState;
 use ratatui_cheese::select::SelectState;
@@ -15,6 +17,35 @@ use ratatui_cheese::theme::Palette;
 use crate::sessions::{self, ScanEvent, Session, TrashItem};
 
 const PREVIEW_MESSAGES: usize = 12;
+/// Rows one wheel notch moves.
+const WHEEL_ROWS: isize = 3;
+/// Two clicks on one row this close together open it.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// A mouse event in terminal cells, whichever host it came from.
+#[derive(Clone, Copy)]
+pub enum Mouse {
+    Click { col: u16, row: u16 },
+    Wheel { col: u16, row: u16, down: bool },
+}
+
+/// Where the last draw put the clickable things; the view refills it every frame.
+#[derive(Default)]
+pub struct Hits {
+    /// Rows of the list this stage shows (sessions, trash or folder picker), one item per row.
+    pub list:        Rect,
+    /// Index of the item on the first row of `list`.
+    pub list_offset: usize,
+    pub tab_row:     u16,
+    /// Folder tabs as `(x start, x end, group)`, end exclusive.
+    pub tabs:        Vec<(u16, u16, usize)>,
+    /// Confirm prompt body: the question on the first row, option i on row `y + 1 + i`.
+    pub options:     Option<Rect>,
+}
+
+fn contains(area: Rect, col: u16, row: u16) -> bool {
+    col >= area.x && col < area.right() && row >= area.y && row < area.bottom()
+}
 
 /// How a text or `group:` term matches: substring, or `regex:<pattern>`.
 enum Attempt {
@@ -220,6 +251,9 @@ pub struct Model {
     pub spinner:       Spinner,
     pub spinner_state: SpinnerState,
     pub should_quit:   bool,
+    pub hits:          Hits,
+    /// Time and row of the last list click, to spot a double-click.
+    last_click:        Option<(Instant, usize)>,
 }
 
 fn choice(options: usize) -> SelectState {
@@ -308,6 +342,8 @@ impl Model {
             palette,
             theme,
             should_quit: false,
+            hits: Hits::default(),
+            last_click: None,
         }
     }
 
@@ -467,6 +503,86 @@ impl Model {
                 self.refilter();
             }
             KeyCode::Esc | KeyCode::Char('q') => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    pub fn mouse(&mut self, ev: Mouse) {
+        self.status.clear();
+        let (col, row) = match ev {
+            Mouse::Click { col, row } | Mouse::Wheel { col, row, .. } => (col, row),
+        };
+        if let Mouse::Wheel { down, .. } = ev {
+            let delta = if down { WHEEL_ROWS } else { -WHEEL_ROWS };
+            let scroll = |offset: &mut u16| {
+                *offset = offset.saturating_add_signed(delta as i16);
+            };
+            match self.stage {
+                _ if self.help => scroll(&mut self.help_scroll),
+                Stage::Detail => scroll(&mut self.detail_scroll),
+                Stage::Browse | Stage::Filter => step(&mut self.list, self.visible.len(), delta),
+                Stage::Trash => step(&mut self.trash_list, self.trash.len(), delta),
+                Stage::MoveTo(_) => step(&mut self.move_list, self.move_dests.len(), delta),
+                Stage::Confirm(_) if down => self.choice.next(),
+                Stage::Confirm(_) => self.choice.prev(),
+                Stage::Loading => {}
+            }
+            return;
+        }
+        if self.help {
+            self.help = false; // like any key that is not a scroll key
+            return;
+        }
+        if let Stage::Confirm(_) = self.stage {
+            let option = self.hits.options.filter(|&body| contains(body, col, row)).map(|body| row - body.y);
+            if let Some(i @ (1 | 2)) = option {
+                self.choice.set_cursor(i as usize - 1);
+                self.resolve(i == 2);
+            }
+            return;
+        }
+        if !matches!(self.stage, Stage::Browse | Stage::Filter | Stage::Trash | Stage::MoveTo(_)) {
+            return;
+        }
+        if matches!(self.stage, Stage::Browse | Stage::Filter) && row == self.hits.tab_row {
+            if let Some(&(_, _, group)) = self.hits.tabs.iter().find(|&&(start, end, _)| col >= start && col < end) {
+                self.group = group;
+                self.list = ListState::default();
+                self.refilter();
+            }
+            return;
+        }
+        if !contains(self.hits.list, col, row) {
+            return;
+        }
+        let index = self.hits.list_offset + (row - self.hits.list.y) as usize;
+        let (list, len) = match self.stage {
+            Stage::Trash => (&mut self.trash_list, self.trash.len()),
+            Stage::MoveTo(_) => (&mut self.move_list, self.move_dests.len()),
+            _ => (&mut self.list, self.visible.len()),
+        };
+        if index >= len {
+            return;
+        }
+        list.select(Some(index));
+        let double = self.last_click.is_some_and(|(at, i)| i == index && at.elapsed() < DOUBLE_CLICK);
+        self.last_click = (!double).then(|| (Instant::now(), index));
+        // The first columns hold the cursor mark and `[x]`: a click there toggles selection.
+        let on_mark = col < self.hits.list.x + 5;
+        match self.stage {
+            Stage::Trash if on_mark => {
+                let dir = self.trash[index].dir.clone();
+                toggle(&mut self.trash_selected, dir);
+            }
+            Stage::Browse | Stage::Filter if on_mark => {
+                let path = self.sessions[self.visible[index]].path.clone();
+                toggle(&mut self.selected, path);
+            }
+            Stage::Browse | Stage::Filter if double => {
+                self.stage = Stage::Browse;
+                self.browse(KeyCode::Enter);
+            }
+            Stage::MoveTo(_) if double => self.move_key(KeyCode::Enter),
             _ => {}
         }
     }
@@ -659,6 +775,11 @@ impl Model {
             KeyCode::Esc | KeyCode::Char('n') => false,
             _ => return,
         };
+        self.resolve(yes);
+    }
+
+    /// Answer the pending question.
+    fn resolve(&mut self, yes: bool) {
         match std::mem::replace(&mut self.stage, Stage::Browse) {
             Stage::Confirm(Pending::Trash(targets)) if yes => self.trash_sessions(targets),
             Stage::Confirm(Pending::Claim(targets)) if yes => self.claim_sessions(targets),
@@ -1102,6 +1223,91 @@ mod tests {
         m.handle(KeyCode::Char('a'));
         m.handle(KeyCode::Char('m'));
         assert_eq!((matches!(m.stage, Stage::Browse), m.status.as_str()), (true, "no other folder to move to"));
+    }
+
+    /// Clicks and wheel against the 140x20 layout: list rows start at (1, 4), the tabs are row 1,
+    /// a confirm prompt's options are rows 4 and 5.
+    #[test]
+    fn mouse_clicks_and_wheel() {
+        let (root, path, second) = two_folders("mouse");
+        let mut m = loaded(root);
+        let click = |m: &mut Model, col, row| {
+            screen(m); // hits come from the last draw
+            m.mouse(Mouse::Click { col, row });
+        };
+        let wheel = |m: &mut Model, down| {
+            screen(m);
+            m.mouse(Mouse::Wheel { col: 30, row: 5, down });
+        };
+
+        // Label click moves the cursor; a click on the mark toggles selection and the tab count.
+        click(&mut m, 30, 5);
+        assert_eq!(m.list.selected(), Some(1));
+        m.last_click = None;
+        click(&mut m, 3, 4);
+        assert_eq!((m.list.selected(), m.selected.len()), (Some(0), 1));
+        assert!(screen(&mut m).contains("proj(1)"));
+        click(&mut m, 3, 4);
+        assert!(m.selected.is_empty());
+        // Below the last row: nothing.
+        click(&mut m, 30, 9);
+        assert_eq!(m.list.selected(), Some(0));
+
+        // Wheel moves the cursor, clamped to the list.
+        wheel(&mut m, true);
+        assert_eq!(m.list.selected(), Some(1));
+        wheel(&mut m, false);
+        assert_eq!(m.list.selected(), Some(0));
+
+        // Double-click opens the transcript; there the wheel scrolls and clicks do nothing.
+        m.last_click = None;
+        click(&mut m, 30, 4);
+        click(&mut m, 30, 4);
+        assert!(matches!(m.stage, Stage::Detail));
+        wheel(&mut m, true);
+        click(&mut m, 30, 4);
+        assert!(matches!(m.stage, Stage::Detail));
+        m.handle(KeyCode::Esc);
+
+        // Clicking a tab switches folder.
+        let tabs: String = screen(&mut m).chars().skip(140).take(140).collect();
+        let other = tabs.find("other").unwrap() as u16;
+        click(&mut m, other, 1);
+        assert_eq!((m.group, m.cursor().map(|s| s.path.clone())), (2, Some(second.clone())));
+        click(&mut m, 1, 1);
+        assert_eq!(m.group, 0);
+
+        // Confirm buttons: Cancel keeps the session, the other button trashes it.
+        m.handle(KeyCode::Char('d'));
+        click(&mut m, 2, 4);
+        assert!(path.exists() && matches!(m.stage, Stage::Browse));
+        m.handle(KeyCode::Char('d'));
+        click(&mut m, 2, 5);
+        assert!(!path.exists() && m.trash.len() == 1);
+
+        // Trash view: the mark toggles selection there too.
+        m.handle(KeyCode::Tab);
+        click(&mut m, 3, 4);
+        assert_eq!(m.trash_selected.len(), 1);
+        m.handle(KeyCode::Char('r'));
+        m.handle(KeyCode::Tab);
+        assert!(path.exists());
+
+        // Folder picker: a double-click picks the folder.
+        m.handle(KeyCode::Home);
+        m.handle(KeyCode::Char('m'));
+        m.last_click = None;
+        click(&mut m, 10, 4);
+        click(&mut m, 10, 4);
+        assert!(screen(&mut m).contains("Move 1 session(s) to "), "{}", screen(&mut m));
+        m.handle(KeyCode::Esc);
+
+        // The key guide: wheel scrolls it, a click closes it.
+        m.handle(KeyCode::Char('?'));
+        wheel(&mut m, true);
+        assert!(m.help && m.help_scroll == 3);
+        click(&mut m, 30, 4);
+        assert!(!m.help);
     }
 
     /// Two folders, one session owned by another account: selection, groups, detail, claim.

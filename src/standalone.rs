@@ -10,7 +10,7 @@ use ratatui::Terminal;
 use ratatui::crossterm::event::KeyCode;
 use soft_ratatui::{EmbeddedTTF, SoftBackend};
 
-use crate::app::Model;
+use crate::app::{Model, Mouse};
 use crate::view;
 
 static FONT_BYTES: &[u8] = include_bytes!("../res/FiraCodeNerdFontMono-Regular.ttf");
@@ -79,6 +79,8 @@ struct EguiApp {
     terminal: AppTerminal,
     model:    Model,
     last:     Instant,
+    /// Where the cell grid was drawn last frame, to turn pointer positions into cells.
+    grid:     egui::Rect,
 }
 
 impl EguiApp {
@@ -87,7 +89,19 @@ impl EguiApp {
         let soft = SoftBackend::<EmbeddedTTF>::new(120, 40, FONT_SIZE, font, None, None);
         let backend = RataguiBackend::new("ccsm", soft);
         let terminal = Terminal::new(backend).expect("ratatui terminal init");
-        Self { terminal, model, last: Instant::now() }
+        Self { terminal, model, last: Instant::now(), grid: egui::Rect::NOTHING }
+    }
+
+    /// Terminal cell under `pos`, if it is over the grid. The grid is an image of exactly
+    /// `cols x rows` cells, so its rect divides evenly.
+    fn cell(&self, pos: egui::Pos2) -> Option<(u16, u16)> {
+        let size = self.terminal.size().ok()?;
+        if !self.grid.contains(pos) || size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let col = (pos.x - self.grid.min.x) / (self.grid.width() / f32::from(size.width));
+        let row = (pos.y - self.grid.min.y) / (self.grid.height() / f32::from(size.height));
+        Some(((col as u16).min(size.width - 1), (row as u16).min(size.height - 1)))
     }
 }
 
@@ -99,6 +113,20 @@ impl eframe::App for EguiApp {
 
         ui.ctx().input(|i| {
             for event in &i.events {
+                let mouse = match event {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                        self.cell(*pos).map(|(col, row)| Mouse::Click { col, row })
+                    }
+                    egui::Event::MouseWheel { delta, .. } if delta.y != 0.0 => i
+                        .pointer
+                        .hover_pos()
+                        .and_then(|pos| self.cell(pos))
+                        .map(|(col, row)| Mouse::Wheel { col, row, down: delta.y < 0.0 }),
+                    _ => None,
+                };
+                if let Some(mouse) = mouse {
+                    self.model.mouse(mouse);
+                }
                 match event {
                     egui::Event::Text(text) => text.chars().for_each(|c| self.model.handle(KeyCode::Char(c))),
                     egui::Event::Key { key, pressed: true, .. } => {
@@ -121,7 +149,7 @@ impl eframe::App for EguiApp {
             .frame(egui::Frame::new().fill(DEFAULT_BG).inner_margin(egui::Margin::ZERO))
             .show_inside(ui, |ui| {
                 self.terminal.draw(|frame| view::view(frame, &mut self.model)).expect("draw");
-                ui.add(self.terminal.backend_mut());
+                self.grid = ui.add(self.terminal.backend_mut()).rect;
             });
 
         ui.ctx().request_repaint_after(self.model.frame_interval());
