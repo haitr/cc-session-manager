@@ -5,7 +5,8 @@
 #   ./ops.sh window [debug|release]         build + run the standalone egui window (default: debug)
 #   ./ops.sh test [filter]                  cargo test
 #   ./ops.sh check                          clippy -D warnings + tests
-#   ./ops.sh install                        release build into .install/bin/ccsm
+#   ./ops.sh install                        cargo install into ~/.cargo/bin/ccsm (replaces it)
+#   ./ops.sh pack                           release build into .install/bin/ccsm
 #   ./ops.sh usage                          show this help
 #   ./ops.sh a + b                          chain: run in order, stop at the first failure (e.g. check + install)
 set -euo pipefail
@@ -31,7 +32,7 @@ fi
 root="$(cd "$(dirname "$0")" && pwd)"
 cd "$root"
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# //'; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# //'; }
 
 # Sets $flags for cargo; exits on a bad profile (not in a subshell, so exit really exits).
 set_profile() {
@@ -65,6 +66,9 @@ case "$cmd" in
     cargo test -q
     ;;
   install)
+    cargo install --locked --force --path "$root"
+    ;;
+  pack)
     cargo install --locked --path "$root" --root "$root/.install"
     echo "installed: $root/.install/bin/ccsm"
     ;;

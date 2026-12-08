@@ -2,6 +2,7 @@
 #![cfg_attr(feature = "standalone", windows_subsystem = "windows")]
 
 mod app;
+mod cli;
 mod sessions;
 mod view;
 // Render host: the real terminal, or (feature `standalone`) a self-contained egui window.
@@ -9,12 +10,12 @@ mod view;
 #[cfg_attr(not(feature = "standalone"), path = "terminal.rs")]
 mod host;
 
-fn main() -> anyhow::Result<()> {
-    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
-        // CCSM_BUILD is the CI run number, set only for numbered pre-release builds.
-        let build = option_env!("CCSM_BUILD").filter(|n| !n.is_empty()).map(|n| format!("+{n}")).unwrap_or_default();
-        println!("ccsm {}{build}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    let root = sessions::claude_home();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::run(&root, &args)? {
+        return Ok(code);
     }
-    host::run(app::Model::new(sessions::claude_home()))
+    host::run(app::Model::new(root))?;
+    Ok(std::process::ExitCode::SUCCESS)
 }

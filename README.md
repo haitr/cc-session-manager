@@ -97,6 +97,32 @@ Grab your archive from [Releases](https://github.com/haitr/claude-code-session-m
 | `?` | key guide |
 | `esc` `q` | back / quit |
 
+## Command line
+
+Every operator also runs as a one-shot command; `ccsm` with no arguments opens the browser.
+
+```sh
+ccsm list [--trash]                   # sessions (● = in use), or trashed ones
+ccsm trash   <id>... [-y]             # move to trash
+ccsm restore <id>...                  # put trashed sessions back
+ccsm purge   <id>... [-y]             # delete trashed sessions for good
+ccsm move    <id>... --to <cwd> [-y]  # move to the project folder of <cwd>
+ccsm claim   <id>... [-y]             # change owner to the signed-in account
+ccsm resume  <id>                     # print `cd <cwd> && claude --resume <id>`
+ccsm usage                            # print this usage
+```
+
+An id is a session uuid or any unique prefix of it. Changes ask `[y/N]` first; `-y` skips that, and is required
+without a terminal. Sessions in use are skipped, as in the browser.
+
+Tab completion (ids, trashed ids, `--to` folders):
+
+```sh
+ccsm completions fish | source        # ~/.config/fish/config.fish
+source <(ccsm completions zsh)        # ~/.zshrc, after compinit
+source <(ccsm completions bash)       # ~/.bashrc
+```
+
 ## Filter
 
 `/`, then comma-separated terms. Same kind = alternatives; every kind present must hold. Case-insensitive.

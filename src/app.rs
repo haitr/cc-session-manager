@@ -881,7 +881,7 @@ impl Model {
 /// Command that resumes the session. Windows: `pushd`, which also switches drive and works in
 /// cmd, PowerShell 7 and Git Bash (`cd` does neither in cmd, `cd /d` breaks the other two).
 /// Elsewhere: a POSIX shell, single-quoted so `$` and backticks stay literal.
-fn resume_command(cwd: &str, uuid: &str) -> String {
+pub(crate) fn resume_command(cwd: &str, uuid: &str) -> String {
     if cfg!(windows) {
         format!("pushd \"{cwd}\" && claude --resume {uuid}")
     } else {
